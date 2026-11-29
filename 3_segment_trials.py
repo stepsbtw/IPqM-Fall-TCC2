@@ -102,8 +102,6 @@ def main():
     for key, first, last in groups:
         subject, activity, with_rifle, repetition = key
         description = DESCRIPTIONS.get(activity.removesuffix('R'))
-        if activity == 'ADL13':
-            continue
         if description is None:
             raise ValueError(f'Unknown activity: {key}')
         stages = description.split('_')
@@ -153,8 +151,6 @@ def main():
             raise ValueError(f'Output gap or overlap: {key}')
     args.output.parent.mkdir(parents=True, exist_ok=True)
     result.to_csv(args.output, index=False)
-    print(f'{len(groups) - sum(key[1] == "ADL13" for key, _, _ in groups)} retained recordings -> {len(result)} segments; {counts}; {args.output}')
-
 
 if __name__ == '__main__':
     main()
