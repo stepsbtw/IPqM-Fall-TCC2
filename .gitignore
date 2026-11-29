@@ -1,1 +1,6 @@
-/dataset
+dataset
+feature_cache
+results
+__pycache__
+analysis
+service
