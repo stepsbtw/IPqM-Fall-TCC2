@@ -84,6 +84,157 @@ def build_combined_labels(frame):
     return frame
 
 
+# Permanent prediction-vector order, preserving the original experiments.
+CLASS_ORDER = {'fall': ('fall', 'non-fall'),
+ 'fall_movement': ('fall', 'moving', 'non-fall-event', 'stationary'),
+ 'fall_movement_shooting': ('fall',
+                            'moving-non-shooting',
+                            'moving-shooting',
+                            'non-fall-event',
+                            'stationary-non-shooting',
+                            'stationary-shooting'),
+ 'fall_posture': ('down', 'fall', 'non-fall-event', 'upright'),
+ 'fall_posture_movement': ('down-moving',
+                           'down-stationary',
+                           'fall',
+                           'non-fall-event',
+                           'upright-moving',
+                           'upright-stationary'),
+ 'fall_posture_movement_shooting': ('down-moving-non-shooting',
+                                    'down-stationary-non-shooting',
+                                    'down-stationary-shooting',
+                                    'fall',
+                                    'non-fall-event',
+                                    'upright-moving-non-shooting',
+                                    'upright-moving-shooting',
+                                    'upright-stationary-non-shooting',
+                                    'upright-stationary-shooting'),
+ 'fall_posture_movement_upright_moving': ('down-moving',
+                                          'down-stationary',
+                                          'fall',
+                                          'jumping',
+                                          'non-fall-event',
+                                          'running',
+                                          'upright-stationary',
+                                          'walking'),
+ 'fall_posture_shooting': ('down-non-shooting',
+                           'down-shooting',
+                           'fall',
+                           'non-fall-event',
+                           'upright-non-shooting',
+                           'upright-shooting'),
+ 'fall_shooting': ('fall', 'non-fall-event', 'non-shooting', 'shooting'),
+ 'fall_transition': ('fall', 'non-fall-non-transition', 'transition'),
+ 'flat': ('crawling',
+          'lying-left-side',
+          'prone',
+          'lying-right-side',
+          'supine',
+          'prone-shooting',
+          'fall-backward',
+          'fall-forward',
+          'fall-left',
+          'fall-right',
+          'jumping',
+          'running',
+          'running-downhill',
+          'running-uphill',
+          'kneel-down',
+          'prone-down',
+          'sit-down',
+          'stand-up',
+          'sitting',
+          'standing',
+          'kneeling-shooting',
+          'walking',
+          'walking-downhill',
+          'walking-downstairs',
+          'walking-uphill',
+          'walking-upstairs',
+          'walking-shooting',
+          'walking-quick-shooting'),
+ 'movement': ('moving', 'stationary'),
+ 'movement_fall_transition_jumping': ('fall', 'jumping', 'moving', 'stationary', 'transition'),
+ 'movement_shooting': ('moving-non-shooting',
+                       'moving-shooting',
+                       'stationary-non-shooting',
+                       'stationary-shooting'),
+ 'movement_shooting_fall_transition_jumping': ('fall',
+                                               'jumping',
+                                               'moving-non-shooting',
+                                               'moving-shooting',
+                                               'stationary-non-shooting',
+                                               'stationary-shooting',
+                                               'transition'),
+ 'new_flat': ('down-moving',
+              'down-stationary-non-shooting',
+              'down-stationary-shooting',
+              'fall',
+              'jumping',
+              'running',
+              'transition',
+              'upright-stationary-non-shooting',
+              'upright-stationary-shooting',
+              'walking-non-shooting',
+              'walking-shooting'),
+ 'posture': ('down', 'upright'),
+ 'posture_fall_transition_jumping': ('down', 'fall', 'jumping', 'transition', 'upright'),
+ 'posture_movement': ('down-moving', 'down-stationary', 'upright-moving', 'upright-stationary'),
+ 'posture_movement_fall_transition_jumping': ('down-moving',
+                                              'down-stationary',
+                                              'fall',
+                                              'jumping',
+                                              'transition',
+                                              'upright-moving',
+                                              'upright-stationary'),
+ 'posture_movement_shooting': ('down-moving-non-shooting',
+                               'down-stationary-non-shooting',
+                               'down-stationary-shooting',
+                               'upright-moving-non-shooting',
+                               'upright-moving-shooting',
+                               'upright-stationary-non-shooting',
+                               'upright-stationary-shooting'),
+ 'posture_movement_shooting_fall_transition_jumping': ('down-moving-non-shooting',
+                                                       'down-stationary-non-shooting',
+                                                       'down-stationary-shooting',
+                                                       'fall',
+                                                       'jumping',
+                                                       'transition',
+                                                       'upright-moving-non-shooting',
+                                                       'upright-moving-shooting',
+                                                       'upright-stationary-non-shooting',
+                                                       'upright-stationary-shooting'),
+ 'posture_movement_shooting_upright_moving': ('down-moving-non-shooting',
+                                              'down-stationary-non-shooting',
+                                              'down-stationary-shooting',
+                                              'jumping-non-shooting',
+                                              'running-non-shooting',
+                                              'upright-stationary-non-shooting',
+                                              'upright-stationary-shooting',
+                                              'walking-non-shooting',
+                                              'walking-shooting'),
+ 'posture_movement_upright_moving': ('down-moving',
+                                     'down-stationary',
+                                     'jumping',
+                                     'running',
+                                     'upright-stationary',
+                                     'walking'),
+ 'posture_shooting': ('down-non-shooting',
+                      'down-shooting',
+                      'upright-non-shooting',
+                      'upright-shooting'),
+ 'posture_shooting_fall_transition_jumping': ('down-non-shooting',
+                                              'down-shooting',
+                                              'fall',
+                                              'jumping',
+                                              'transition',
+                                              'upright-non-shooting',
+                                              'upright-shooting'),
+ 'shooting': ('non-shooting', 'shooting'),
+ 'shooting_fall_transition_jumping': ('fall', 'jumping', 'non-shooting', 'shooting', 'transition'),
+ 'transition': ('non-transition', 'transition'),
+ 'upright_moving': ('jumping', 'running', 'walking')}
+
 def read_task_definitions(path):
     """Discover individual and generated targets; ignore window metadata."""
     import pandas as pd
@@ -94,7 +245,10 @@ def read_task_definitions(path):
         if column not in frame:
             continue
         labels = frame[column].astype('string').fillna('unknown').str.strip()
-        classes = sorted(set(labels) - {'', 'unknown'})
+        observed = set(labels) - {'', 'unknown'}
+        classes = list(CLASS_ORDER[task])
+        if observed != set(classes):
+            raise ValueError(f'{task}: labels differ from fixed class order: missing={set(classes)-observed}, unexpected={observed-set(classes)}')
         if len(classes) < 2:
             raise ValueError(f'{column}: expected at least two known classes')
         definitions[task] = (column, classes)
@@ -779,8 +933,8 @@ def _run_classical():
         parser.add_argument('--windows', type=Path, required=True, help='TRAINING window CSV (the original single-CSV behavior is preserved).')
         parser.add_argument('--test-windows', type=Path, help='Optional TEST window CSV. Typically use the matching 1-second-stride CSV. If omitted, train and test use --windows as before.')
         parser.add_argument('--parquet-dir', type=Path, required=True)
-        parser.add_argument('--output', type=Path, default=Path('results'), help='Shared results folder (rf.csv/knn.csv/svc.csv/lgbm.csv/cnn1conv.csv)')
-        parser.add_argument('--cache-dir', type=Path, default=Path('feature_cache/rf_reduced'), help='Persistent feature cache, keyed by extraction code')
+        parser.add_argument('--output', type=Path, default=Path('results_current'), help='Shared results folder (rf.csv/knn.csv/svc.csv/lgbm.csv/cnn1conv.csv)')
+        parser.add_argument('--cache-dir', type=Path, default=Path('dataset/feature_cache'), help='Persistent feature cache, keyed by extraction code')
         parser.add_argument('--no-cache', action='store_true')
         parser.add_argument('--overwrite', action='store_true', help='Replace existing task predictions for the same window and configuration')
         parser.add_argument('--devices', default='all')
@@ -1302,7 +1456,7 @@ def _run_cnn():
                     torch.xpu.manual_seed_all(args.seed + fold_number)
                 model = build_cnn_model(
                     len(mask), len(classes),
-                    window_samples=train_len
+                    architecture="cnn1conv", window_samples=train_len
                 ).to(device)
                 if args.weighted:
                     counts = np.bincount(y_fit, minlength=len(classes))
@@ -1400,7 +1554,7 @@ def _run_cnn():
         p.add_argument('--windows', type=Path, required=True, help='TRAINING windows CSV')
         p.add_argument('--test-windows', type=Path, help='Matching 1-second-stride TEST CSV')
         p.add_argument('--parquet-dir', type=Path, required=True)
-        p.add_argument('--output', type=Path, default=Path('results/cnn_nested_pairs'))
+        p.add_argument('--output', type=Path, default=Path('results_current/cnn_nested_pairs'))
         p.add_argument('--overwrite', action='store_true')
         p.add_argument('--hz', type=float, default=50.0)
         p.add_argument('--devices', default='all')

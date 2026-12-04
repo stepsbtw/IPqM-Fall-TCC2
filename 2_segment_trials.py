@@ -58,11 +58,11 @@ DESCRIPTIONS = {
     'MO7': 'walking_prone-down_prone-shooting',
     'MO8': 'running_prone-down_prone-shooting', 
     'MO9': 'crawling',
-    'FALL1': 'standing_frontal-fall_supine',
-    'FALL2': 'standing_frontal-fall_prone',
-    'FALL3': 'standing_back-fall_supine',
-    'FALL4': 'standing_right-fall_rightside',
-    'FALL5': 'standing_left-fall_leftside',
+    'FALL1': 'standing_fall-forward_supine',
+    'FALL2': 'standing_fall-forward_prone',
+    'FALL3': 'standing_fall-backward_supine',
+    'FALL4': 'standing_fall-right_lying-right-side',
+    'FALL5': 'standing_fall-left_lying-left-side',
 }
 
 
@@ -72,7 +72,7 @@ def main():
     parser.add_argument('--falls-annotations', required=True, type=Path)
     parser.add_argument('--transitions-annotations', required=True, type=Path)
     parser.add_argument('--hz', type=int, default=50)
-    parser.add_argument('--output', type=Path, default=Path('trials_split.csv'))
+    parser.add_argument('--output', type=Path, default=Path('trials_segmented.csv'))
     args = parser.parse_args()
     if args.hz <= 0:
         parser.error('--hz must be positive')
@@ -131,9 +131,7 @@ def main():
             if not first <= c0 <= i0 <= peak < i1 <= c1 <= last:
                 raise ValueError(f'{key}: invalid saved core/context/peak')
             add(first, c0, [stages[0]])
-            add(c0, i0, [stages[1]])
-            add(i0, i1, [stages[1]])
-            add(i1, c1, [stages[1]])
+            add(c0, c1, [stages[1]])
             add(c1, last, [stages[2]])
             counts['falls' if key in falls else 'transitions'] += 1
         else:

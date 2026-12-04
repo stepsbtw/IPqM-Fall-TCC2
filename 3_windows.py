@@ -4,18 +4,45 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-GROUPS = {'upright-stationary': ('standing', 'sitting', 'kneeling-shooting'), 'walking': ('walking', 'walking-uphill', 'walking-downhill', 'walking-shooting', 'walking-quick-shooting', 'walking-upstairs', 'walking-downstairs'), 'running': ('running', 'running-uphill', 'running-downhill'), 'down-stationary': ('supine', 'prone', 'prone-shooting', 'leftside', 'rightside'), 'down-moving': ('crawling',), 'fall': ('frontal-fall', 'back-fall', 'right-fall', 'left-fall'), 'non-fall-event': ('prone-down', 'kneel-down', 'sit-down', 'stand-up'), 'jumping': ('jumping',)}
+GROUPS = {'upright-stationary': ('standing', 'sitting', 'kneeling-shooting'), 'walking': ('walking', 'walking-uphill', 'walking-downhill', 'walking-shooting', 'walking-quick-shooting', 'walking-upstairs', 'walking-downstairs'), 'running': ('running', 'running-uphill', 'running-downhill'), 'down-stationary': ('supine', 'prone', 'prone-shooting', 'lying-left-side', 'lying-right-side'), 'down-moving': ('crawling',), 'fall': ('fall-forward', 'fall-backward', 'fall-right', 'fall-left'), 'non-fall-event': ('prone-down', 'kneel-down', 'sit-down', 'stand-up'), 'jumping': ('jumping',)}
 PRIMARY = {old: new for new, labels in GROUPS.items() for old in labels}
 SHOOTING = {'walking-shooting', 'walking-quick-shooting', 'kneeling-shooting', 'prone-shooting'}
 UPRIGHT = {'upright-stationary', 'walking', 'running'}
 DOWN = {'down-stationary', 'down-moving'}
 MOVING = {'walking', 'running', 'down-moving'}
-TRANSITIONS = {'frontal-fall', 'back-fall', 'right-fall', 'left-fall', 'prone-down', 'kneel-down', 'sit-down', 'stand-up'}
+TRANSITIONS = {'fall-forward', 'fall-backward', 'fall-right', 'fall-left', 'prone-down', 'kneel-down', 'sit-down', 'stand-up'}
 PRIORITIES = {'activity': ['fall', 'jumping', 'non-fall-event', 'down-moving', 'running', 'walking', 'down-stationary', 'upright-stationary'], 'shooting': ['shooting', 'non-shooting', 'unknown'], 'posture': ['down', 'upright', 'unknown'], 'movement': ['moving', 'stationary', 'unknown'], 'fall': ['fall', 'non-fall'], 'transition': ['transition', 'non-transition']}
 KEYS = ('subject_id', 'activity', 'with_rifle', 'repetition')
-COLUMNS = ['subject_id', 'activity', 'with_rifle', 'repetition', 'start_index', 'end_index', 'label_fractions', 'transition_label', 'fall_label', 'posture_label', 'movement_label', 'shooting_label', 'upright_moving_label', 'flat_label', 'new_flat_label']
+COLUMNS = ['subject_id', 'activity', 'with_rifle', 'repetition', 'start_index', 'end_index', 'label_fractions', 'flat_label', 'new_flat_label', 'fall_label', 'transition_label', 'posture_label', 'movement_label', 'shooting_label', 'upright_moving_label']
 
-LABEL_MAP = {'standing': ('upright-stationary-non-shooting-standing', 'upright-stationary-non-shooting'), 'walking-downhill': ('walking-non-shooting-downhill', 'walking-non-shooting'), 'running-uphill': ('running-non-shooting-uphill', 'running-non-shooting'), 'running-downhill': ('running-non-shooting-downhill', 'running-non-shooting'), 'running': ('running-non-shooting', 'running-non-shooting'), 'jumping': ('jumping-non-shooting', 'jumping-non-shooting'), 'walking-upstairs': ('walking-non-shooting-upstairs', 'walking-non-shooting'), 'walking-downstairs': ('walking-non-shooting-downstairs', 'walking-non-shooting'), 'sit-down': ('transition-sit-down', 'transition'), 'sitting': ('upright-stationary-non-shooting-sitting', 'upright-stationary-non-shooting'), 'stand-up': ('transition-stand-up', 'transition'), 'walking-uphill': ('walking-non-shooting-uphill', 'walking-non-shooting'), 'frontal-fall': ('fall-frontal', 'fall'), 'supine': ('down-stationary-non-shooting-supine', 'down-stationary-non-shooting'), 'prone': ('down-stationary-non-shooting-prone', 'down-stationary-non-shooting'), 'back-fall': ('fall-back', 'fall'), 'right-fall': ('fall-right', 'fall'), 'rightside': ('down-stationary-non-shooting-right-side', 'down-stationary-non-shooting'), 'kneel-down': ('transition-kneel-down', 'transition'), 'kneeling-shooting': ('upright-stationary-shooting-kneeling', 'upright-stationary-shooting'), 'prone-down': ('transition-prone-down', 'transition'), 'prone-shooting': ('down-stationary-shooting-prone', 'down-stationary-shooting'), 'crawling': ('down-moving-non-shooting-crawling', 'down-moving-non-shooting'), 'walking': ('walking-non-shooting', 'walking-non-shooting'), 'walking-shooting': ('walking-shooting', 'walking-shooting'), 'walking-quick-shooting': ('walking-shooting-quick', 'walking-shooting'), 'left-fall': ('fall-left', 'fall'), 'leftside': ('down-stationary-non-shooting-left-side', 'down-stationary-non-shooting')}
+GROUPED_LABEL = {'crawling': 'down-moving',
+ 'fall-backward': 'fall',
+ 'fall-forward': 'fall',
+ 'fall-left': 'fall',
+ 'fall-right': 'fall',
+ 'jumping': 'jumping',
+ 'kneel-down': 'transition',
+ 'kneeling-shooting': 'upright-stationary-shooting',
+ 'lying-left-side': 'down-stationary-non-shooting',
+ 'lying-right-side': 'down-stationary-non-shooting',
+ 'prone': 'down-stationary-non-shooting',
+ 'prone-down': 'transition',
+ 'prone-shooting': 'down-stationary-shooting',
+ 'running': 'running',
+ 'running-downhill': 'running',
+ 'running-uphill': 'running',
+ 'sit-down': 'transition',
+ 'sitting': 'upright-stationary-non-shooting',
+ 'stand-up': 'transition',
+ 'standing': 'upright-stationary-non-shooting',
+ 'supine': 'down-stationary-non-shooting',
+ 'walking': 'walking-non-shooting',
+ 'walking-downhill': 'walking-non-shooting',
+ 'walking-downstairs': 'walking-non-shooting',
+ 'walking-quick-shooting': 'walking-shooting',
+ 'walking-shooting': 'walking-shooting',
+ 'walking-uphill': 'walking-non-shooting',
+ 'walking-upstairs': 'walking-non-shooting'}
 
 def detailed_winner(counts):
     # Resolve ties consistently with event priority; retain detailed class.
@@ -110,7 +137,7 @@ def main():
                     raise ValueError(f'{trial}: incomplete window [{start}, {end})')
                 result = {dimension: winner(votes[dimension], dimension) for dimension in PRIORITIES}
                 chosen = detailed_winner(detailed)
-                flat, new_flat = LABEL_MAP[chosen]
+                flat, new_flat = chosen, GROUPED_LABEL[chosen]
                 upright_moving = PRIMARY[chosen] if PRIMARY[chosen] in ('walking', 'running', 'jumping') else 'unknown'
                 counts[flat] += 1
                 writer.writerow({

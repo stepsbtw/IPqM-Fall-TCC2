@@ -1,6 +1,5 @@
 dataset
-feature_cache
 results
-__pycache__
-analysis
-service
+__pycache__/
+extra
+*.png

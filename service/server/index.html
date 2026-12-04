@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPqM-Fall · Inference</title>
+<style>
+:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#182b36;background:#f4f6f8}*{box-sizing:border-box}
+body{margin:0}.page{max-width:850px;margin:36px auto;padding:0 20px}
+header,.line,.result,.meta{display:flex;align-items:center;justify-content:space-between;gap:15px}
+header{margin-bottom:26px}h1{margin:0;font-size:29px}h2{margin:0 0 12px;font-size:17px}p{color:#6c7a83;margin:6px 0 0}
+.status{border-radius:20px;padding:7px 13px;background:#e9edf0;font-size:13px;font-weight:650}
+.status.live{background:#dff4e7;color:#216c3a}.status.offline{background:#ffe7e4;color:#a13229}
+section{background:#fff;border:1px solid #e1e5e9;border-radius:12px;padding:18px 21px;margin:13px 0}
+.line{justify-content:flex-start;flex-wrap:wrap}label{cursor:pointer;white-space:nowrap}label input{accent-color:#26759d}
+button{background:#246b8f;color:white;border:0;border-radius:7px;padding:8px 14px;cursor:pointer}
+.meta{flex-wrap:wrap;justify-content:flex-start;font-size:13px;color:#586c78;gap:10px 24px}
+.meta b{color:#253a47}.result{justify-content:flex-start;border-top:1px solid #ecf0f2;padding:14px 0;min-height:73px}
+.task{flex:0 0 145px;font-size:14px;color:#49616f;text-transform:capitalize;font-weight:600}
+.result img{height:48px;width:48px;object-fit:contain}.answer{flex:1;min-width:0}
+.answer strong{display:block;font-size:17px;overflow-wrap:anywhere}.answer small{color:#69808a}
+.confidence{font-size:17px;font-variant-numeric:tabular-nums;font-weight:700}
+.empty{padding:22px 0;color:#798892}.error{color:#b52d2d;font-size:13px}
+@media(max-width:500px){.page{margin:18px auto}.result{gap:8px}.task{flex-basis:88px;font-size:12px}.result img{width:36px;height:36px}header{align-items:flex-start}}
+</style>
+</head>
+<body>
+<main class="page">
+<header><div><h1>IPqM-Fall</h1><p>Live activity classification · Early sensor fusion</p></div><span id="status" class="status">Connecting</span></header>
+<section><div class="line"><strong>Devices:</strong>
+<label><input type="checkbox" name="device" value="chest"> Chest</label>
+<label><input type="checkbox" name="device" value="left"> Left</label>
+<label><input type="checkbox" name="device" value="right"> Right</label>
+<button id="apply" type="button">Apply</button><span id="message" role="status"></span></div></section>
+<section><div class="meta">
+<span>Model: <b id="model">—</b></span><span>Window: <b id="window">—</b></span>
+<span>Rate: <b id="hz">—</b></span><span>Received: <b id="count">0</b></span>
+<span>Pending: <b id="pending">0</b></span><span>Last window: <b id="last">—</b></span>
+</div></section>
+<section><h2>Classification results</h2><div id="results" aria-live="polite"><p class="empty">Waiting for synchronized sensor windows…</p></div></section>
+<p style="font-size:12px">Research prototype · Results depend on available models and sensor streams.</p>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const icons={fall:'fall.png',walking:'walking.png',running:'running.png',jumping:'jumping.png',crawling:'crawling.png',sweeping:'sweeping.png',standing:'standing.png',kneeling:'kneeling.png',sitting:'sitting.png'};
+const text=(v)=>document.createTextNode(String(v ?? '—'));
+function iconFor(label){const s=String(label||'').toLowerCase();if(s.includes('non-fall'))return icons.standing;if(s.includes('fall'))return icons.fall;if(s.includes('run'))return icons.running;if(s.includes('walk'))return icons.walking;if(s.includes('crawl')||s.includes('down-moving'))return icons.crawling;if(s.includes('jump'))return icons.jumping;if(s.includes('sweep'))return icons.sweeping;if(s.includes('kneel'))return icons.kneeling;if(s.includes('sit'))return icons.sitting;if(s.includes('prone')||s.includes('down'))return 'down_prone.png';return icons.standing;}
+function render(data){const host=el('results');host.replaceChildren();const preds=data?.last_result?.predictions||{};const keys=Object.keys(preds).sort();if(!keys.length){const p=document.createElement('p');p.className='empty';p.append(text('Waiting for synchronized sensor windows…'));host.append(p);return;}
+for(const task of keys){const pred=preds[task]||{};const row=document.createElement('div');row.className='result';const t=document.createElement('div');t.className='task';t.append(text(task.replaceAll('_',' ')));const img=document.createElement('img');img.src='/static/labels/'+iconFor(pred.prediction);img.alt='';const body=document.createElement('div');body.className='answer';const b=document.createElement('strong');b.append(text(pred.thresholded_prediction||pred.prediction));body.append(b);const c=document.createElement('div');c.className='confidence';c.append(text(Number.isFinite(pred.confidence)?Math.round(100*pred.confidence)+'%':'—'));row.append(t,img,body,c);host.append(row);}}
+let lastConfig='';let isSaving=false;
+async function update(){try{const r=await fetch('/status',{cache:'no-store'});if(!r.ok)throw Error('status');const d=await r.json();el('status').textContent=d.last_result?'Live':d.pending_windows?'Buffering':'Waiting';el('status').className='status'+(d.last_result?' live':'');el('model').textContent=d.model_group||'—';el('window').textContent=d.window_seconds+' s';el('hz').textContent=d.hz+' Hz';el('count').textContent=d.predictions;el('pending').textContent=d.pending_windows;el('last').textContent=d.last_result?.window_id??'—';const cfg=JSON.stringify(d.required_devices);if(!isSaving && cfg!==lastConfig){lastConfig=cfg;document.querySelectorAll('[name=device]').forEach(x=>x.checked=d.required_devices.includes(x.value));}render(d);}catch(e){el('status').textContent='Offline';el('status').className='status offline';}}
+el('apply').addEventListener('click',async()=>{const devices=Array.from(document.querySelectorAll('[name=device]:checked'),x=>x.value);if(!devices.length){el('message').textContent='Select at least one device';return;}isSaving=true;el('message').textContent='Saving…';try{const r=await fetch('/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({required_devices:devices})});const d=await r.json();if(!r.ok||d.ok===false)throw Error(d.error||'Unable to select models');el('message').textContent='Saved';lastConfig='';await update();}catch(e){el('message').textContent=e.message;}finally{isSaving=false;}});
+update();setInterval(update,1000);
+</script>
+</body></html>
