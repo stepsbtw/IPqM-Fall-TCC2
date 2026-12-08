@@ -271,6 +271,33 @@ def _select_names(value, allowed, name):
         raise ValueError(f'{name}: choose unique values from {list(allowed)}')
     return selected
 
+def _sensor_layout(value, devices):
+    """Uniform sensor selection, or explicit per-device selection."""
+    modalities = ('acc', 'gyro')
+    devices = tuple(d for d in ('chest', 'left', 'right') if d in devices)
+    if ':' not in value and ';' not in value:
+        selected = _select_names(value, modalities, '--sensors')
+        return {d: tuple(s for s in modalities if s in selected) for d in devices}
+    layout = {}
+    for entry in value.strip().lower().split(';'):
+        device, sep, selection = entry.partition(':')
+        device = device.strip()
+        if not sep or device not in devices or device in layout:
+            raise ValueError('--sensors: use one device:acc,gyro entry per selected device, separated by semicolons')
+        selected = _select_names(selection, modalities, '--sensors')
+        layout[device] = tuple(s for s in modalities if s in selected)
+    if set(layout) != set(devices):
+        raise ValueError('--sensors: explicit layout must cover exactly the selected devices')
+    return {d: layout[d] for d in devices}
+
+
+def _sensor_layout_key(layout):
+    choices = list(layout.values())
+    if all(v == choices[0] for v in choices):
+        return ','.join(choices[0])
+    return ';'.join(f'{d}:{",".join(v)}' for d, v in layout.items())
+
+
 def _add_ablation_arguments(parser):
     parser.add_argument('--ablate-devices', action='store_true', help='Run all 7 nonempty device subsets')
     parser.add_argument('--ablate-sensors', action='store_true', help='Run acc+gyro, acc only, and gyro only')
@@ -280,6 +307,10 @@ def _add_ablation_arguments(parser):
 def _ablation_configs(args, parser):
     from argparse import Namespace
     from itertools import product
+    explicit_layout = ':' in args.sensors or ';' in args.sensors
+    if explicit_layout and (args.ablate_devices or args.ablate_sensors):
+        parser.error('Explicit per-device --sensors cannot be combined with --ablate-devices or --ablate-sensors; run layouts individually')
+    _sensor_layout(args.sensors, _select_names(args.devices, ('chest', 'left', 'right'), '--devices'))
     if args.ablate_devices and set(_select_names(args.devices, ('chest', 'left', 'right'), '--devices')) != {'chest', 'left', 'right'}:
         parser.error('--ablate-devices cannot be combined with a restricted --devices selection')
     if args.ablate_sensors and set(_select_names(args.sensors, ('acc', 'gyro'), '--sensors')) != {'acc', 'gyro'}:
@@ -404,20 +435,15 @@ def _prediction_frame(windows, indices, task, classes, probabilities):
 
 def _result_configuration(args, cnn=False):
 
-    def canonical(value, choices):
-        requested = str(value).strip().lower()
-        if requested == 'all':
-            return ','.join(choices)
-        tokens = [t.strip() for t in requested.split(',') if t.strip()]
-        return ','.join((t for t in choices if t in tokens))
-    devices = canonical(args.devices, ('chest', 'left', 'right'))
-    sensors = canonical(args.sensors, ('acc', 'gyro'))
+    layout = _sensor_layout(args.sensors, _select_names(args.devices, ('chest', 'left', 'right'), '--devices'))
+    devices = ','.join(layout)
+    sensors = _sensor_layout_key(layout)
     magnitude = 'only_mag' if args.magnitudes_only else 'no_mag' if args.no_magnitudes else 'mag'
     return dict(zip(RESULT_CONFIG, (devices, sensors, magnitude)))
 
 def _checkpoint_dir(args, task):
     cfg = _result_configuration(args, cnn=True)
-    key = '__'.join(cfg[k].replace(',', '-') for k in RESULT_CONFIG)
+    key = '__'.join(cfg[k].replace(',', '-').replace(':', '_').replace(';', '__') for k in RESULT_CONFIG)
     return args.output / 'models' / 'cnn1conv' / key / task
 
 
@@ -938,7 +964,7 @@ def _run_classical():
         parser.add_argument('--no-cache', action='store_true')
         parser.add_argument('--overwrite', action='store_true', help='Replace existing task predictions for the same window and configuration')
         parser.add_argument('--devices', default='all')
-        parser.add_argument('--sensors', default='all')
+        parser.add_argument('--sensors', default='all', help='all, acc, gyro, or per-device layout (e.g. chest:acc;left:all;right:all)')
         parser.add_argument('--tasks', default='all')
         magnitude_group = parser.add_mutually_exclusive_group()
         magnitude_group.add_argument('--no-magnitudes', action='store_true')
@@ -990,14 +1016,14 @@ def _run_classical():
         print(f'Model parameters: {estimator.get_params(deep=False)}', flush=True)
         try:
             devices = _select_names(args.devices, DEVICES, '--devices')
-            sensors = _select_names(args.sensors, SENSORS, '--sensors')
+            sensors = _sensor_layout(args.sensors, devices)
             task_definitions = read_task_definitions(args.windows)
             args.task_definitions = task_definitions
             tasks = _select_names(args.tasks, tuple(task_definitions), '--tasks')
         except ValueError as exc:
             parser.error(str(exc))
         spec = feature_spec()
-        mask = [i for i, (_, d, s, g, mag) in enumerate(spec) if d in devices and s in sensors and (mag if args.magnitudes_only else not mag if args.no_magnitudes else True)]
+        mask = [i for i, (_, d, s, g, mag) in enumerate(spec) if s in sensors.get(d, ()) and (mag if args.magnitudes_only else not mag if args.no_magnitudes else True)]
         if not mask:
             parser.error('No features selected')
         try:
@@ -1316,7 +1342,7 @@ def _run_cnn():
     def run(args):
         try:
             devices = _select_names(args.devices, DEVICES, '--devices')
-            sensors = _select_names(args.sensors, SENSORS, '--sensors')
+            sensors = _sensor_layout(args.sensors, devices)
             task_definitions = read_task_definitions(args.windows)
             args.task_definitions = task_definitions
             tasks = _select_names(args.tasks, tuple(task_definitions), '--tasks')
@@ -1331,7 +1357,7 @@ def _run_cnn():
                 or args.num_workers < 0 or args.cpu_threads < 0):
             raise SystemExit('Invalid learning rate, weight decay, or num workers')
         source_spec = channel_spec()
-        mask = [i for i, (_, device, sensor, mag) in enumerate(source_spec) if device in devices and sensor in sensors and (mag if args.magnitudes_only else not mag if args.no_magnitudes else True)]
+        mask = [i for i, (_, device, sensor, mag) in enumerate(source_spec) if sensor in sensors.get(device, ()) and (mag if args.magnitudes_only else not mag if args.no_magnitudes else True)]
         if not mask:
             raise ValueError('No channels selected')
         selected_names = [ALL_CHANNELS[i] for i in mask]
@@ -1558,7 +1584,7 @@ def _run_cnn():
         p.add_argument('--overwrite', action='store_true')
         p.add_argument('--hz', type=float, default=50.0)
         p.add_argument('--devices', default='all')
-        p.add_argument('--sensors', default='all')
+        p.add_argument('--sensors', default='all', help='all, acc, gyro, or per-device layout (e.g. chest:acc;left:all;right:all)')
         p.add_argument('--tasks', default='all')
         g = p.add_mutually_exclusive_group()
         g.add_argument('--no-magnitudes', action='store_true')

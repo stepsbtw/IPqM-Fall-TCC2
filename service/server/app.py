@@ -1,338 +1,317 @@
-#!/usr/bin/env python3
-"""IPqM-Fall live inference server. Python stdlib HTTP + trained RF.
-
-Run: python app.py --host 0.0.0.0 --port 5000 --models-dir models
-
-POST /predict {"device":"chest","window_id":"<epoch end ms>",
-               "samples":[[ax,ay,az,wx,wy,wz], ... rows]}
-Each Android client posts timestamp-interpolated real IMU samples. The
-server waits for ALL devices required by the model and fuses only matching
-window_id values. It never substitutes missing sensor data in a model that
-requires those sensors.
-"""
+"""IPqM-Fall live recognition: 50 Hz, 2 s windows, 1 s stride."""
 import argparse
-from itertools import combinations
 import json
-import math
-import os
-from collections import deque
+import logging
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qs
-
-import joblib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, unquote
+from rf import RandomForest
 import numpy as np
 
-from features import DEVICES, FEATURE_SET
-
+HZ, WINDOW_SECONDS, WINDOW_SAMPLES, STRIDE_MS = 50, 2, 100, 1000
 MAX_BODY = 2_000_000
-ALLOWED_HZ = (25, 50, 100, 200)
-ALLOWED_WINDOW_SECONDS = (1, 2, 3, 5, 10)
+LOG = logging.getLogger("ipqm")
+DEVICES = ('chest', 'left', 'right')
+MODALITIES = ('acc', 'gyro')
+TIME_STATS = ('mean', 'std', 'min', 'max', 'iqr', 'maxad', 'minad')
+FLAT = set("crawling lying-left-side prone lying-right-side supine prone-shooting fall-backward fall-forward fall-left fall-right jumping running running-downhill running-uphill kneel-down prone-down sit-down stand-up sitting standing kneeling-shooting walking walking-downhill walking-downstairs walking-uphill walking-upstairs walking-shooting walking-quick-shooting".split())
+FALL = {label for label in FLAT if label.startswith('fall-')}
+TRANSITIONS = {'kneel-down', 'prone-down', 'sit-down', 'stand-up'}
+DOWN = {'lying-left-side', 'lying-right-side', 'prone', 'supine', 'prone-shooting'}
+SHOOTING = {'prone-shooting', 'kneeling-shooting', 'walking-shooting', 'walking-quick-shooting'}
+
+
+def integrated(label):
+    if label not in FLAT: raise ValueError(f'Unknown flat class: {label}')
+    if label in FALL: return 'fall'
+    if label in TRANSITIONS: return 'transition'
+    if label.startswith('running'): return 'running'
+    if label == 'jumping': return 'jumping'
+    if label == 'crawling': return 'down-moving'
+    state = 'walking' if label.startswith('walking') else 'down-stationary' if label in DOWN else 'upright-stationary'
+    return state + ('-shooting' if label in SHOOTING else '-non-shooting')
+
+
+def canonical(config):
+    if not isinstance(config, dict) or not config or set(config)-set(DEVICES):
+        raise ValueError('Invalid device_sensors')
+    for d, sensors in config.items():
+        if not isinstance(sensors, list) or not sensors or len(set(sensors)) != len(sensors) or set(sensors)-set(MODALITIES):
+            raise ValueError(f'Invalid sensors for {d}')
+    return {d: [m for m in MODALITIES if m in config[d]] for d in DEVICES if d in config}
+
+
+def feature_names(config, magnitude=True):
+    # Keep device-major, then modality-major order for raw axes.
+    axes = [f'{d}_{a}' for d, sensors in config.items() for m in sensors for a in (('ax','ay','az') if m=='acc' else ('wx','wy','wz'))]
+    mags = [f'{d}_{"a" if m=="acc" else "w"}_mag' for d, sensors in config.items() for m in sensors]
+    return [f'{c}_{stat}' for stat in TIME_STATS for c in axes+(mags if magnitude else [])]
+
+
+def extract(readings, config, magnitude=True):
+    arrays = [np.asarray(readings[d], dtype=np.float32) for d in config]
+    mags = [np.linalg.norm(x[:,i:i+3], axis=1) for x in arrays for i in range(0,x.shape[1],3)] if magnitude else []
+    w = np.column_stack(arrays+mags).astype(np.float64)
+    mean = w.mean(axis=0)
+    q25,q75 = np.percentile(w,[25,75],axis=0)
+    ad = np.abs(np.diff(w,axis=0))
+    f = np.concatenate([mean,np.sqrt(np.mean((w-mean)**2,axis=0)),w.min(axis=0),w.max(axis=0),q75-q25,ad.max(axis=0),ad.min(axis=0)]).astype(np.float32)
+    if not np.isfinite(f).all(): raise ValueError('Nonfinite features')
+    return f
+
+
+OUTPUTS = ('PLMFS','PLMF','P','M','S','F')
+DEFAULT_OUTPUTS = ['PLMF','P','M','S','F']
+
+
+TASK_CLASSES = {'flat': FLAT}
+
+def mappings(label):
+    combined = integrated(label)
+    event = label in FALL or label in TRANSITIONS
+    return {'PLMFS': combined,
+            'PLMF': combined.removesuffix('-non-shooting').removesuffix('-shooting'),
+            'P': 'event' if event else 'down' if label in DOWN or label == 'crawling' else 'upright',
+            'M': 'event' if event else 'moving' if label.startswith(('walking','running')) or label in ('jumping','crawling') else 'stationary',
+            'S': 'event' if event else 'shooting' if label in SHOOTING else 'non-shooting',
+            'F': 'fall' if label in FALL else 'non-fall'}
+
+
+def parse_layout(config):
+    devices = config['devices'].split(',')
+    sensors = config['sensors']
+    if ':' in sensors:
+        layout = {d: ms.split(',') for d, ms in (item.split(':') for item in sensors.split(';'))}
+    else:
+        layout = {d: sensors.split(',') for d in devices}
+    if set(layout) != set(devices): raise ValueError('Device layout mismatch')
+    layout = canonical(layout)
+    if any(ms != ['acc','gyro'] for d,ms in layout.items() if d != 'chest') or ('chest' in layout and layout['chest'] not in (['acc'],['acc','gyro'])):
+        raise ValueError('Only chest may omit gyroscope')
+    return layout
+
+
+def model_location(path, root):
+    """Read the migrated directory layout without loading a forest."""
+    parts = list(path.relative_to(root).parts[:-1])
+    if not parts:
+        raise ValueError(f'Missing device folder: {path}')
+    mag = 'no_mag' if parts[-1] == 'no_mag' else 'mag'
+    if mag == 'no_mag':
+        parts.pop()
+    devices = parts[0].split('-')
+    if devices != [d for d in DEVICES if d in devices]:
+        raise ValueError(f'Invalid device folder: {path}')
+    expected = 2 if 'chest' in devices else 1
+    if len(parts) != expected or (expected == 2 and parts[1] not in ('acc', 'acc-gyro')):
+        raise ValueError(f'Expected migrated deployment structure: {path}')
+    config = {d: ['acc'] if d == 'chest' and parts[1] == 'acc' else ['acc','gyro'] for d in devices}
+    return config, mag
+
+
+def load_model(path, task, config, mag):
+    model = RandomForest(path)
+    if (model.n_features_in_ != len(feature_names(config, mag == 'mag'))
+            or len(set(model.classes_)) != len(model.classes_) or set(model.classes_) != TASK_CLASSES[task]):
+        raise ValueError(f'Incompatible features or classes: {path}')
+    return model
 
 
 class Inference:
-    """Model families selected by window geometry. All tasks evaluated together."""
-    def __init__(self, models_dir, *, window_seconds=2, stride_ms=1000, threshold=0.5,
-                 pending_ttl=12.0, required_devices=None, chest_acc_only=False):
-        self.models_dir=Path(models_dir).resolve()
-        self.lock=threading.RLock()
-        self.model_lock=threading.RLock()
-        self.available_models=self.scan_models()
-        if not self.available_models:raise ValueError(f'No deployment model manifests found in {self.models_dir}')
-        self.threshold=self.check_threshold(threshold)
-        self.stride_ms=self.check_stride(stride_ms)
-        self.pending_ttl=self.check_ttl(pending_ttl)
-        self.pending={}
-        self.latest=None
-        self.predictions=0
-        self.stream_events=deque(maxlen=180)
-        self.stream_seq=0
-        self.loaded={}
-        self.activate(window_seconds, required_devices, chest_acc_only)
+    def __init__(self, models_dir, group=None):
+        self.lock = threading.RLock()
+        self.groups = {}
+        self.model = None
+        self.latest, self.predictions = None, 0
+        self.window_id = 0
+        self.anchor_end = None
+        self.closed_end = None
+        self.newest_end = None
+        root = Path(models_dir)
+        for path in sorted(root.rglob('flat.rf')):
+            config, mag = model_location(path, root)
+            if mag != 'mag': continue
+            key = '_'.join(d+'-'+''.join('a' if x=='acc' else 'g' for x in v) for d,v in config.items())+'__mag'
+            if key in self.groups: raise ValueError(f'Duplicate flat model for {key}')
+            self.groups[key] = {'device_sensors':config, 'magnitude':mag, 'path':path}
+        if not self.groups:
+            raise ValueError(f'No flat.rf models with magnitudes found in {root}; run export_android.py first')
+        group = group or max(self.groups, key=lambda k: sum(map(len,self.groups[k]['device_sensors'].values())))
+        self.activate(group, DEFAULT_OUTPUTS)
 
-    @staticmethod
-    def check_threshold(value):
-        x=float(value)
-        if not math.isfinite(x) or not 0<=x<=1:raise ValueError('threshold must be in [0,1]')
-        return x
-    @staticmethod
-    def check_stride(value):
-        x=int(value)
-        if x not in (250,500,1000,2000,5000):raise ValueError('Invalid stride_ms')
-        return x
-    @staticmethod
-    def check_ttl(value):
-        x=float(value)
-        if not math.isfinite(x) or not 1<=x<=120:raise ValueError('pending_ttl must be between 1 and 120')
-        return x
+    def available_outputs(self, group):
+        return list(OUTPUTS)
 
-    @staticmethod
-    def canonical_devices(devices):
-        if isinstance(devices, str):
-            raise ValueError("Select a list of devices")
-        devices=tuple(devices)
-        if not devices or len(set(devices))!=len(devices) or any(d not in DEVICES for d in devices):
-            raise ValueError("Select unique devices: chest, left, right")
-        return tuple(d for d in DEVICES if d in devices)
-
-    def family_dir(self, seconds, devices, chest_acc_only=False):
-        seconds=float(seconds)
-        if seconds not in (2,5):
-            raise ValueError("Supported windows: 2 and 5 seconds")
-        devices=self.canonical_devices(devices)
-        if chest_acc_only and "chest" not in devices:raise ValueError("ACC-only chest requires chest")
-        modality=("acc" if len(devices)==1 else "chest_acc") if chest_acc_only else "acc_gyro"
-        return self.models_dir / "_".join(devices) / modality / str(int(seconds)) / "RF"
-
-    def scan_models(self):
-        from features import feature_names
-        found=[]
-        # Only canonical device/window/RF/task paths are recognized. Empty folders are fine.
-        paths=[]
-        for count in range(1,len(DEVICES)+1):
-            for devices in combinations(DEVICES,count):
-                for seconds in (2,5):
-                    for chest_acc_only in ((False,True) if 'chest' in devices else (False,)):
-                        family=self.family_dir(seconds,devices,chest_acc_only)
-                        if family.is_dir():
-                            for task_dir in sorted(family.iterdir()):
-                                if task_dir.is_dir() and (task_dir/'manifest.json').is_file():
-                                    paths.append((task_dir/'manifest.json',devices,seconds,chest_acc_only))
-                                elif task_dir.is_dir() and (task_dir/'model.joblib').is_file():
-                                    raise ValueError(f'Missing manifest: {task_dir}')
-        for p, path_devices, path_seconds, chest_acc_only in paths:
-            data=json.loads(p.read_text(encoding='utf-8'))
-            model_path=p.parent/'model.joblib'
-            if not model_path.is_file():raise ValueError(f'Missing model for {p}')
-            if data.get('model')!='rf' or data.get('feature_set') != FEATURE_SET:
-                raise ValueError(f'Unsupported model definition: {p}')
-            devices=tuple(data['devices'])
-            if devices != path_devices or float(data['window_seconds']) != path_seconds or data['task'] != p.parent.name:
-                raise ValueError(f'Manifest does not match deployment path: {p}')
-            if not devices or any(device not in DEVICES for device in devices) or len(set(devices)) != len(devices):
-                raise ValueError(f'Unsupported device set for current Android streams: {p}')
-            names=feature_names(data['feature_set'], devices, chest_acc_only)
-            if chest_acc_only and any(name.startswith('chest_w') for name in data['selected_names']):
-                raise ValueError(f'Chest gyro features not allowed: {p}')
-            idx=data['selected_indices']
-            if [names[i] for i in idx] != data['selected_names']:
-                raise ValueError(f'Feature name/order incompatibility: {p}')
-            if data['window_samples'] != round(data['window_seconds']*data['sample_rate_hz']):
-                raise ValueError(f'Invalid window geometry: {p}')
-            if float(data['sample_rate_hz']) != 50.0:
-                raise ValueError('This Android setup expects 50 Hz model input')
-            expected={d: (['acc'] if chest_acc_only and d=='chest' else ['acc','gyro']) for d in devices}
-            if data.get('device_sensors', {d:data.get('sensors') for d in devices}) != expected:
-                raise ValueError(f'Unsupported device set for current Android streams: {p}')
-            group=f"{'_'.join(devices)}_{p.parent.parent.parent.parent.name}_{float(data['window_seconds']):g}s"
-            found.append({'path':str(model_path),'manifest':data,
-                          'task':data['task'],'group':group,'family_dir':str(p.parent.parent),
-                          'window_seconds':data['window_seconds'],
-                          'window_samples':data['window_samples'],
-                          'hz':data['sample_rate_hz'],
-                          'required_devices':list(devices),
-                          'chest_acc_only':chest_acc_only,'features':len(idx),'name':f"{group}/{data['task']}"})
-        return found
-
-    def activate(self, seconds, required_devices=None, chest_acc_only=False):
-        seconds=float(seconds)
-        required_devices=self.canonical_devices(DEVICES if required_devices is None else required_devices)
-        family=self.family_dir(seconds,required_devices,chest_acc_only)
-        matching=[m for m in self.available_models if m['family_dir']==str(family)]
-        if not matching:raise ValueError(f'No deployed models in {family.relative_to(self.models_dir)}')
-        group=matching[0]['group']
-        hz=matching[0]['hz'];n=matching[0]['window_samples']
-        for m in matching:
-            if m['hz']!=hz or m['window_samples']!=n:raise ValueError('Tasks have inconsistent window geometry')
-        if group not in self.loaded:
-            loaded={}
-            for m in matching:
-                model=joblib.load(m['path'])  # TRUSTED artifacts only
-                manifest=m['manifest']
-                if not hasattr(model,'predict_proba') or model.n_features_in_!=len(manifest['selected_indices']):
-                    raise ValueError(f'Incompatible model: {m["name"]}')
-                if list(map(str,model.classes_))!=list(map(str,manifest['model_classes'])):
-                    raise ValueError(f'Class order mismatch: {m["name"]}')
-                if m['task'] in loaded:raise ValueError('Duplicate task')
-                loaded[m['task']]=(model,manifest)
-            self.loaded[group]=loaded
-        self.group=group
-        self.models=self.loaded[group]
-        self.hz=hz;self.n=n
-        self.required=list(required_devices)
-        self.chest_acc_only=chest_acc_only
-        self.pending.clear()
-        self.latest=None
+    def activate(self, group, outputs):
+        if group not in self.groups: raise ValueError('Unavailable model group')
+        if (not isinstance(outputs,list) or len(set(outputs)) != len(outputs)
+                or set(outputs)-set(OUTPUTS) or {'PLMF','PLMFS'}.issubset(outputs)):
+            raise ValueError('Choose at most one combined display and any individual outputs')
+        entry = self.groups[group]
+        changed = getattr(self,'group',None) != group
+        if changed:
+            model = load_model(entry['path'], 'flat', entry['device_sensors'], 'mag')
+            self.model = model
+            self.pending, self.sessions = {}, {}
+            self.latest = None
+            self.skipped = 0
+        self.group, self.config_sensors = group, entry['device_sensors']
+        self.magnitude = 'mag'
+        self.outputs = [o for o in OUTPUTS if o in outputs]
+        LOG.info('CONFIG group=%s outputs=%s', group, ', '.join(self.outputs))
 
     def config(self):
-        with self.lock:
-            return {'threshold':self.threshold,'stride_ms':self.stride_ms,
-                    'pending_ttl':self.pending_ttl,'hz':self.hz,'window_seconds':self.n/self.hz,
-                    'window_samples':self.n,'required_devices':list(self.required),
-                    'model_group':self.group,'model_file':self.group,'chest_acc_only':self.chest_acc_only,
-                    'tasks':sorted(self.models),
-                    'available_models':[{'name':m['name'],'task':m['task'],'group':m['group'],
-                                         'window_seconds':m['window_seconds'],'hz':m['hz'],
-                                         'features':m['features'],'chest_acc_only':m['chest_acc_only'],'required_devices':m['required_devices']} for m in self.available_models]}
+        return {'model_group':self.group,'device_sensors':self.config_sensors,'required_devices':list(self.config_sensors),'outputs':self.outputs,'hz':HZ,'window_seconds':2,'window_samples':100,'stride_ms':STRIDE_MS,'available_models':[{'group':k,'device_sensors':v['device_sensors'],'outputs':self.available_outputs(k)} for k,v in self.groups.items()]}
 
     def update_config(self,data):
-        if not isinstance(data,dict) or not data:raise ValueError('Nonempty JSON object required')
-        allowed={'threshold','stride_ms','pending_ttl','hz','window_seconds','required_devices','model_group','chest_acc_only'}
-        if set(data)-allowed:raise ValueError(f'Unknown config settings: {sorted(set(data)-allowed)}')
-        with self.model_lock:
-            with self.lock:
-                target_seconds=float(data.get('window_seconds',self.n/self.hz))
-                if float(data.get('hz',self.hz))!=50.0:raise ValueError('Models are trained at 50 Hz; resample client readings to 50 Hz')
-                required_devices=self.canonical_devices(data.get('required_devices',self.required))
-                checked={key:validator(data.get(key,getattr(self,key))) for key,validator in
-                         [('threshold',self.check_threshold),('stride_ms',self.check_stride),
-                          ('pending_ttl',self.check_ttl)]}
-                chest_acc_only=data.get('chest_acc_only',self.chest_acc_only if 'chest' in required_devices else False)
-                if not isinstance(chest_acc_only,bool):raise ValueError('chest_acc_only must be boolean')
-                changed=chest_acc_only != self.chest_acc_only or target_seconds != self.n/self.hz or list(required_devices) != self.required
-                if changed:self.activate(target_seconds, required_devices,chest_acc_only)
-                old_stride=self.stride_ms
-                for key,val in checked.items():setattr(self,key,val)
-                if changed or self.stride_ms!=old_stride:self.pending.clear()
-                return {'ok':True,'config':self.config(),
-                        'note':'Restart all device streams when window size or stride changes.'}
-
-    def log_stream(self,event):
-        self.stream_seq+=1
-        self.stream_events.append({'seq':self.stream_seq,**event})
-
-    def validate(self,data):
-        if not isinstance(data,dict):raise ValueError('Expected JSON object')
-        device=str(data.get('device','')).strip().lower()
-        if device not in self.required:raise ValueError(f'device must be one of {self.required}')
-        wid=str(data.get('window_id','')).strip()
-        if not wid.isdigit() or not 10<=len(wid)<=16:raise ValueError('window_id must be epoch milliseconds')
-        if 'hz' in data and float(data['hz'])!=self.hz:raise ValueError(f'Expected {self.hz} Hz')
-        if 'window_samples' in data and int(data['window_samples'])!=self.n:raise ValueError(f'Expected {self.n} samples')
-        raw=np.asarray(data.get('samples'),dtype=np.float32)
-        width=3 if device=='chest' and self.chest_acc_only else 6
-        if raw.shape!=(self.n,width) or not np.isfinite(raw).all():
-            raise ValueError(f'Expected finite {self.n} x {width} sensor samples, got {raw.shape}')
-        return device,wid,raw
+        with self.lock:
+            if not isinstance(data,dict) or set(data)-{'model_group','outputs'}: raise ValueError('Invalid configuration')
+            group = data.get('model_group',self.group)
+            if group not in self.groups: raise ValueError('Unavailable model group')
+            outputs = data.get('outputs',self.outputs)
+            if group != self.group or outputs != self.outputs:
+                self.activate(group,outputs)
+            return {'ok':True,'config':self.config()}
 
     def predict_all(self,readings):
-        from features import from_devices,extract_window
-        from features import feature_names
-        raw=from_devices(readings, self.required, self.chest_acc_only)
-        features={}
-        for _,manifest in self.models.values():
-            fs=manifest['feature_set']
-            if fs not in features:features[fs]=extract_window(raw,self.hz,fs,self.required,self.chest_acc_only)
-        result={}
-        for task,(model,manifest) in self.models.items():
-            names=feature_names(manifest['feature_set'],self.required,self.chest_acc_only)
-            x=features[manifest['feature_set']][[names.index(name) for name in manifest['selected_names']]].reshape(1,-1)
-            probs=model.predict_proba(x)[0]
-            labels=[str(c) for c in model.classes_]
-            k=int(np.argmax(probs))
-            result[task]={'prediction':labels[k], 'confidence':round(float(probs[k]),6),
-                          'probabilities':{label:round(float(prob),6) for label,prob in zip(labels,probs)}}
-        return result
+        features = extract(readings,self.config_sensors,self.magnitude=='mag')
+        label = str(self.model.predict(features.reshape(1,-1))[0])
+        return {o:{'prediction':v} for o,v in mappings(label).items()}
 
-    def submit_polar(self,data):
-        """Receive real ACC for visualization without injecting nonexistent gyro into inference."""
-        with self.model_lock, self.lock:
-            if not isinstance(data,dict) or data.get('device') != 'chest' or data.get('source') != 'polar_h10':
-                raise ValueError('Expected Polar H10 chest payload')
-            if self.chest_acc_only:return self.submit(data)
-            wid=str(data.get('window_id',''))
-            if not wid.isdigit() or not 10<=len(wid)<=16 or int(wid)%self.stride_ms:
-                raise ValueError('Invalid window_id')
-            if float(data.get('hz',0))!=self.hz or int(data.get('window_samples',0))!=self.n:
-                raise ValueError('Window geometry changed; restart stream')
-            raw=np.asarray(data.get('samples'),dtype=np.float32)
-            if raw.shape!=(self.n,3) or not np.isfinite(raw).all():
-                raise ValueError(f'Expected finite {self.n} x 3 Polar ACC samples')
-            step=max(1,int(math.ceil(self.n/250)))
-            self.log_stream({'type':'samples','device':'chest','source':'polar_h10','window_id':wid,
-                             'hz':self.hz,'window_samples':self.n,'step':step,'samples':raw[::step].round(5).tolist()})
-            return {'ok':True,'status':'telemetry_only','samples':self.n,'window_id':wid},200
-
-    def submit(self,data):
-        with self.model_lock:
-            device,wid,samples=self.validate(data)
-            now=time.monotonic()
-            with self.lock:
-                if int(wid)%self.stride_ms!=0:
-                    raise ValueError(f'window_id must align to stride_ms={self.stride_ms}')
-                for k,v in list(self.pending.items()):
-                    if now-v['time']>self.pending_ttl:del self.pending[k]
-                item=self.pending.setdefault(wid,{'time':now,'data':{}})
-                item['data'][device]=samples
-                step=max(1,int(math.ceil(self.n/250)))
-                self.log_stream({'type':'samples','device':device,'window_id':wid,'hz':self.hz,
-                                 'window_samples':self.n,'step':step,'samples':samples[::step].round(5).tolist()})
-                missing=[d for d in self.required if d not in item['data']]
-                if missing:
-                    return {'ok':True,'status':'waiting','window_id':wid,
-                            'received':[d for d in self.required if d not in missing],'missing':missing},202
-                readings=item['data'].copy()
-                del self.pending[wid]
-            task_results=self.predict_all(readings)
-            fall=task_results.get('fall')
-            fall_probability=fall['probabilities'].get('fall') if fall else None
-            if fall_probability is not None:
-                fall_decision='fall' if fall_probability>=self.threshold else 'non-fall'
-                fall['thresholded_prediction']=fall_decision
-                fall['confidence']=round(fall_probability if fall_decision=='fall' else 1-fall_probability,6)
-            else:
-                fall_decision=None
-            result={'ok':True,'status':'complete','window_id':wid,'model_group':self.group,
-                    'predictions':task_results,'prediction':fall_decision,
-                    'fall_probability':fall_probability,'threshold':self.threshold,
-                    'confidence':round(fall_probability if fall_decision=='fall' else 1-fall_probability,6)
-                    if fall_probability is not None else None,
-                    'devices':list(self.required),'hz':self.hz,'window_seconds':self.n/self.hz,
-                    'server_time_ms':int(time.time()*1000)}
-            with self.lock:
-                self.latest=result;self.predictions+=1
-                self.log_stream({'type':'prediction','window_id':wid,'prediction':fall_decision,
-                                 'probability':fall_probability,'predictions':task_results})
+    def submit(self, data, received_ms=None):
+        """Store complete timestamped device windows, never merge raw batches."""
+        received_ms = time.time()*1000 if received_ms is None else received_ms
+        with self.lock:
+            d = data['device']
+            if d not in DEVICES:
+                raise ValueError('Unknown device')
+            if d not in self.config_sensors:
+                return {'ok':True,'status':'ignored'},202
+            end = data.get('window_end_ms')
+            if type(end) is not int or end % STRIDE_MS:
+                raise ValueError('Expected window_end_ms on the one-second epoch grid; update the client')
+            now = time.time()*1000
+            if end > now+1000 or now-end > 3000:
+                LOG.info('DROP %s | window outside live time range | age=%+.0fms', d, now-end)
+                return {'ok':True,'status':'stale'},202
+            session = data['session']
+            if not isinstance(session,str) or not session:
+                raise ValueError('Missing session')
+            streams = data['streams']
+            if not isinstance(streams,dict) or set(streams)-set(MODALITIES):
+                raise ValueError('Unexpected sensor streams')
+            required = self.config_sensors[d]
+            if not all(m in streams for m in required):
+                raise ValueError(f'{d}: missing selected sensors')
+            incoming = {}
+            for m in required:
+                x = np.asarray(streams[m],dtype=np.float64)
+                if x.ndim != 2 or x.shape[1] != 4 or not 2 <= len(x) <= 1000 or not np.isfinite(x).all():
+                    raise ValueError('Expected finite [epoch_ms,x,y,z] rows')
+                if np.any(np.diff(x[:,0]) <= 0):
+                    raise ValueError('Sensor timestamps must increase')
+                if x[0,0] > end-2000 or x[-1,0] < end-20:
+                    raise ValueError(f'{d}/{m}: incomplete window coverage')
+                if x[0,0] < end-2500 or x[-1,0] > end+500:
+                    raise ValueError(f'{d}/{m}: samples outside window margin')
+                incoming[m] = x
+            if self.anchor_end is None:
+                self.anchor_end = end
+            if end < self.anchor_end or (self.closed_end is not None and end <= self.closed_end):
+                return {'ok':True,'status':'obsolete'},202
+            # Retain at most three one-second slots; no continuous sensor history.
+            self.newest_end = max(end,self.newest_end or end)
+            cutoff = max(self.newest_end-2*STRIDE_MS, now-3000)
+            self.discard_before(cutoff, 'incomplete/expired')
+            if end < cutoff:
+                return {'ok':True,'status':'obsolete'},202
+            previous = self.sessions.get(d)
+            if previous and previous != session:
+                LOG.info('SESSION %s restarted',d)
+                for slot in self.pending.values():
+                    slot.pop(d,None)
+                self.latest = None
+            self.sessions[d] = session
+            window_id = self.id_for(end)
+            slot = self.pending.setdefault(end,{})
+            if d in slot:
+                return {'ok':True,'status':'duplicate'},202
+            slot[d] = incoming
+            LOG.info('RX #%d | %s | %s | newest_age=%+.0fms',window_id,d,
+                     ' '.join(f'{m}={len(x)}' for m,x in incoming.items()),
+                     received_ms-min(x[-1,0] for x in incoming.values()))
+            LOG.info('BUFFER #%d | %d/%d devices | %s | pending=%d',window_id,len(slot),len(self.config_sensors),
+                     ' | '.join(f'{dev}/{m}: {len(x)} samples ({np.ptp(x[:,0]):.0f}ms)' for dev,streams in slot.items() for m,x in streams.items()),len(self.pending))
+            missing = [dev for dev in self.config_sensors if dev not in slot]
+            if missing:
+                LOG.info('WAIT #%d | missing=%s',window_id,', '.join(missing))
+                return {'ok':True,'status':'waiting','window_id':window_id,'missing':missing},202
+            # Prefer a complete live window over older incomplete windows.
+            self.discard_before(end,'superseded by complete window')
+            self.pending.pop(end)
+            self.closed_end = end
+            self.window_id = window_id
+            tic = time.perf_counter()
+            grid = end-2000+np.arange(WINDOW_SAMPLES)*20
+            readings = {}
+            for dev, modalities in self.config_sensors.items():
+                arrays = []
+                for m in modalities:
+                    x = slot[dev][m]
+                    t = x[:,0]
+                    right = np.clip(np.searchsorted(t,grid),1,len(t)-1)
+                    left = right-1
+                    exact = (t[right]==grid) | (t[left]==grid)
+                    if np.any((t[right]-t[left]>150)&~exact):
+                        self.skipped += 1
+                        LOG.info('SKIP #%d | %s/%s interpolation gap >150ms',window_id,dev,m)
+                        return {'ok':True,'status':'skipped','window_id':window_id},202
+                    arrays.append(np.column_stack([np.interp(grid,t,x[:,i]) for i in (1,2,3)]))
+                readings[dev] = np.column_stack(arrays)
+            interpolation_ms = (time.perf_counter()-tic)*1000
+            LOG.info('ALIGN #%d | OK | %d samples per sensor',window_id,WINDOW_SAMPLES)
+            predictions = self.predict_all(readings)
+            processing_ms = (time.perf_counter()-tic)*1000
+            latency_ms = time.time()*1000-(end-20)
+            LOG.info('PRED #%d | %s | interpolation=%.2fms features+RF=%.2fms sample-to-result=%+.0fms',
+                     window_id,' | '.join(f'{o}={p["prediction"]}' for o,p in predictions.items() if o in self.outputs),
+                     interpolation_ms,processing_ms-interpolation_ms,latency_ms)
+            result = {'ok':True,'status':'complete','window_id':window_id,'latency_ms':round(latency_ms,1),
+                      'processing_ms':round(processing_ms,2),'model_group':self.group,'predictions':predictions,
+                      'devices':list(self.config_sensors),'server_time_ms':int(time.time()*1000)}
+            self.latest = result
+            self.predictions += 1
             return result,200
 
-    def status(self, since=0):
+    def id_for(self,end):
+        return 1+(end-self.anchor_end)//STRIDE_MS
+
+    def discard_before(self,cutoff,reason):
+        for end in sorted(self.pending):
+            if end >= cutoff:
+                break
+            slot = self.pending.pop(end)
+            self.skipped += 1
+            self.closed_end = max(end,self.closed_end or end)
+            self.window_id = max(self.window_id,self.id_for(end))
+            LOG.info('SKIP #%d | %s | missing=%s',self.id_for(end),reason,
+                     ', '.join(d for d in self.config_sensors if d not in slot))
+
+    def status(self):
         with self.lock:
-            return {'ok':True,'model_type':'RandomForestClassifier',
-                    'model_file':self.group,'model_group':self.group,
-                    'required_devices':list(self.required),'chest_acc_only':self.chest_acc_only,'hz':self.hz,'samples_per_device':self.n,
-                    'features':max(len(m['selected_indices']) for _,m in self.models.values()),
-                    'tasks':sorted(self.models),'predictions':self.predictions,
-                    'pending_windows':len(self.pending),'threshold':self.threshold,
-                    'stride_ms':self.stride_ms,'pending_ttl':self.pending_ttl,
-                    'window_seconds':self.n/self.hz,
-                    'available_models':self.config()['available_models'],
-                    'last_result':self.latest,'seq':self.stream_seq,
-                    'events':[e for e in self.stream_events if e['seq']>since],
-                    'oldest_seq':self.stream_events[0]['seq'] if self.stream_events else self.stream_seq,
-                    'server_time_ms':int(time.time()*1000)}
+            now = time.time()*1000
+            self.discard_before(now-3000,'expired')
+            return {**self.config(),'ok':True,'predictions':self.predictions,
+                    'pending_windows':len(self.pending),
+                    'buffered_samples':{f'#{self.id_for(end)}/{d}/{m}':len(x) for end,slot in self.pending.items() for d,streams in slot.items() for m,x in streams.items()},
+                    'skipped_windows':self.skipped,'window_id':self.window_id,'last_result':self.latest,'server_time_ms':int(now)}
 
+WEB_DIR = Path(__file__).resolve().parent
 
-# Minimal local inference interface; no telemetry charts.
-WEB_DIR = Path(__file__).parent
-STATIC_FILES = {
-    '/': ('index.html', 'text/html; charset=utf-8'),
-    '/index.html': ('index.html', 'text/html; charset=utf-8'),
-    '/static/labels/back_fall.png': ('labels/back_fall.png', 'image/png'),
-    '/static/labels/crawling.png': ('labels/crawling.png', 'image/png'),
-    '/static/labels/down_prone.png': ('labels/down_prone.png', 'image/png'),
-    '/static/labels/down_supine.png': ('labels/down_supine.png', 'image/png'),
-    '/static/labels/fall.png': ('labels/fall.png', 'image/png'),
-    '/static/labels/front_fall.png': ('labels/front_fall.png', 'image/png'),
-    '/static/labels/jumping.png': ('labels/jumping.png', 'image/png'),
-    '/static/labels/kneeling.png': ('labels/kneeling.png', 'image/png'),
-    '/static/labels/running.png': ('labels/running.png', 'image/png'),
-    '/static/labels/sitting.png': ('labels/sitting.png', 'image/png'),
-    '/static/labels/standing.png': ('labels/standing.png', 'image/png'),
-    '/static/labels/sweeping.png': ('labels/sweeping.png', 'image/png'),
-    '/static/labels/walking.png': ('labels/walking.png', 'image/png'),
-}
+def default_models_dir():
+    return WEB_DIR / 'models'
 
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, content, status=200):
@@ -345,30 +324,33 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        route = urlsplit(self.path)
-        if route.path in STATIC_FILES:
-            filename, content_type = STATIC_FILES[route.path]
-            data = (WEB_DIR / filename).read_bytes()
-            self.send_response(200)
-            self.send_header('Content-Type', content_type)
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Content-Length', str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-        elif route.path == '/status':
-            try:
-                since = int(parse_qs(route.query).get('since', ['0'])[0])
-                if since < 0:
-                    raise ValueError('since must be nonnegative')
-                self.send_json(INFERENCE.status(since))
-            except (TypeError, ValueError):
-                self.send_json({'ok': False, 'error': 'Invalid since sequence'}, 400)
+        route = urlsplit(self.path).path
+        if route == '/status':
+            return self.send_json(INFERENCE.status())
+        if route in ('/', '/index.html'):
+            path, content_type = WEB_DIR / 'index.html', 'text/html; charset=utf-8'
+        elif route.startswith('/static/labels/'):
+            name = unquote(route.removeprefix('/static/labels/'))
+            folder = (WEB_DIR / 'labels').resolve()
+            path = (folder / name).resolve()
+            if not path.is_relative_to(folder) or path.suffix != '.png':
+                return self.send_json({'ok':False,'error':'Not found'},404)
+            content_type = 'image/png'
         else:
-            self.send_json({'ok':False,'error':'Not found'},404)
+            return self.send_json({'ok':False,'error':'Not found'},404)
+        if not path.is_file():
+            return self.send_json({'ok':False,'error':'Not found'},404)
+        raw = path.read_bytes()
+        self.send_response(200)
+        self.send_header('Content-Type',content_type)
+        self.send_header('Cache-Control','no-store')
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('Content-Length',str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
     def do_POST(self):
-        if self.path not in ('/predict', '/config', '/polar'):
+        if self.path not in ('/stream', '/config'):
             self.send_json({'ok':False,'error':'Not found'},404)
             return
         try:
@@ -376,11 +358,13 @@ class Handler(BaseHTTPRequestHandler):
             if not (0 < length <= (4096 if self.path == '/config' else MAX_BODY)):
                 self.send_json({'ok':False,'error':'Request body too large or empty'},413)
                 return
-            payload = json.loads(self.rfile.read(length))
+            raw = self.rfile.read(length)
+            received_ms = time.time()*1000
+            payload = json.loads(raw)
             if self.path == '/config':
                 self.send_json(INFERENCE.update_config(payload))
             else:
-                response, status = INFERENCE.submit_polar(payload) if self.path == '/polar' else INFERENCE.submit(payload)
+                response, status = INFERENCE.submit(payload, received_ms)
                 self.send_json(response,status)
         except (ValueError, TypeError, KeyError) as exc:
             self.send_json({'ok':False,'error':str(exc)},400)
@@ -389,25 +373,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({'ok':False,'error':'Inference failed; check server console'},500)
 
     def log_message(self, fmt, *args):
-        if urlsplit(self.path).path != '/status':
+        if urlsplit(self.path).path not in ('/status','/stream'):
             super().log_message(fmt,*args)
 
 
 if __name__ == '__main__':
-    p=argparse.ArgumentParser(description='IPqM multitask RF inference + simple results page')
-    p.add_argument('--models-dir',default=str(Path(__file__).with_name('models')))
-    p.add_argument('--window-seconds',type=float,default=2.0,choices=(2.0,5.0))
-    p.add_argument('--devices', nargs='+', choices=DEVICES, default=list(DEVICES))
-    p.add_argument('--chest-acc-only',action='store_true')
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s.%(msecs)03d %(message)s', datefmt='%H:%M:%S')
+    p = argparse.ArgumentParser()
+    p.add_argument('--models-dir', type=Path, default=default_models_dir())
+    p.add_argument('--group')
     p.add_argument('--host',default='0.0.0.0')
     p.add_argument('--port',type=int,default=5000)
-    p.add_argument('--threshold',type=float,default=0.5)
-    p.add_argument('--stride-ms',type=int,default=1000)
-    p.add_argument('--pending-ttl',type=float,default=12.)
-    args=p.parse_args()
-    INFERENCE=Inference(args.models_dir,window_seconds=args.window_seconds,
-                        threshold=args.threshold,stride_ms=args.stride_ms,
-                        pending_ttl=args.pending_ttl, required_devices=args.devices,chest_acc_only=args.chest_acc_only)
-    print(f'Loaded {INFERENCE.group}: {sorted(INFERENCE.models)}; {INFERENCE.n} samples at {INFERENCE.hz} Hz',flush=True)
-    print(f'Open http://localhost:{args.port}',flush=True)
+    args = p.parse_args()
+    INFERENCE = Inference(args.models_dir,args.group)
+    print(f'Indexed {len(INFERENCE.groups)} configurations, loaded one Flat model for {INFERENCE.group}; open http://localhost:{args.port}',flush=True)
     ThreadingHTTPServer((args.host,args.port),Handler).serve_forever()
